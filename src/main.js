@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { Sky } from 'three/examples/jsm/objects/Sky.js';
+import { rigCharacter } from './rig.js';
+import { CharacterAnimator, patchCloth } from './animator.js';
+import { Joystick } from './joystick.js';
+
+const params = new URLSearchParams(location.search);
+const FIXED_STEP = params.has('fixed'); // deterministic 30 fps stepping (used for captures)
 
 // ---------- Renderer / scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -9,23 +16,51 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.9;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xa9b8a0);
-scene.fog = new THREE.Fog(0xa9b8a0, 30, 140);
+scene.fog = new THREE.Fog(0xb9c6c9, 40, 170);
 
 const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 500);
 
+// ---------- Sky + image based lighting ----------
+const SUN_DIR = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(55), THREE.MathUtils.degToRad(35));
+const sky = new Sky();
+sky.scale.setScalar(450);
+Object.assign(sky.material.uniforms, {});
+sky.material.uniforms.turbidity.value = 6;
+sky.material.uniforms.rayleigh.value = 1.6;
+sky.material.uniforms.mieCoefficient.value = 0.005;
+sky.material.uniforms.mieDirectionalG.value = 0.8;
+sky.material.uniforms.sunPosition.value.copy(SUN_DIR);
+scene.add(sky);
+{
+  // Environment map from the sky so PBR textures (normal / roughness / metal) read correctly
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  const envSky = new Sky();
+  envSky.scale.setScalar(450);
+  for (const k of ['turbidity', 'rayleigh', 'mieCoefficient', 'mieDirectionalG']) envSky.material.uniforms[k].value = sky.material.uniforms[k].value;
+  envSky.material.uniforms.sunPosition.value.copy(SUN_DIR);
+  envScene.add(envSky);
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(400, 16).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x3d4626 }));
+  ground.position.y = -1;
+  envScene.add(ground);
+  scene.environment = pmrem.fromScene(envScene, 0.02).texture;
+  scene.environmentIntensity = 0.75;
+}
+
 // ---------- Lighting ----------
-scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x4a3f2a, 1.1));
-const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
-sun.position.set(20, 30, 12);
+scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x4a3f2a, 0.45));
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.6);
+sun.position.copy(SUN_DIR).multiplyScalar(40);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 const sc = sun.shadow.camera;
-sc.left = -25; sc.right = 25; sc.top = 25; sc.bottom = -25; sc.near = 1; sc.far = 80;
+sc.left = -18; sc.right = 18; sc.top = 18; sc.bottom = -18; sc.near = 1; sc.far = 100;
+sun.shadow.normalBias = 0.02;
 sun.shadow.bias = -0.0005;
 scene.add(sun, sun.target);
 
@@ -112,10 +147,10 @@ for (const [x, z, w, d] of [[0, ARENA, ARENA * 2, 1], [0, -ARENA, ARENA * 2, 1],
 // ---------- Character ----------
 const player = new THREE.Group(); // root moved by controls
 scene.add(player);
-const bodyPivot = new THREE.Group(); // procedural bob/lean applied here
-player.add(bodyPivot);
 
 const CHARACTER_HEIGHT = 1.8;
+let animator = null;
+let worldScale = 1;
 const loaderEl = document.getElementById('loader');
 const barFill = document.getElementById('bar-fill');
 const loaderText = document.getElementById('loader-text');
@@ -125,25 +160,40 @@ const gltfLoader = new GLTFLoader().setDRACOLoader(draco);
 gltfLoader.load(
   '/models/character.glb',
   (gltf) => {
-    const model = gltf.scene;
-    model.traverse((o) => {
-      if (o.isMesh) {
-        o.castShadow = true;
-        o.receiveShadow = true;
+    loaderText.textContent = 'Rigging soldier…';
+    // Let the text paint before the (synchronous) skin-weight pass.
+    setTimeout(() => {
+      gltf.scene.updateMatrixWorld(true);
+      let src = null;
+      gltf.scene.traverse((o) => { if (o.isMesh && !src) src = o; });
+      const mat = src.material;
+      mat.envMapIntensity = 1.0;
+      for (const tex of [mat.map, mat.normalMap, mat.roughnessMap, mat.metalnessMap]) {
+        if (tex) tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
       }
-    });
-    // Normalize: scale to target height, feet on ground, centered on X/Z.
-    const box = new THREE.Box3().setFromObject(model);
-    const size = box.getSize(new THREE.Vector3());
-    const scale = CHARACTER_HEIGHT / size.y;
-    model.scale.setScalar(scale);
-    box.setFromObject(model);
-    const center = box.getCenter(new THREE.Vector3());
-    model.position.set(-center.x, -box.min.y, -center.z);
-    bodyPivot.add(model);
+      patchCloth(mat);
 
-    loaderEl.classList.add('done');
-    document.getElementById('hud').classList.remove('hidden');
+      const { mesh, bones } = rigCharacter(src);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+      patchCloth(depth);
+      mesh.customDepthMaterial = depth;
+
+      // Normalize: scale to target height, feet on ground, centred on X/Z.
+      const holder = new THREE.Group();
+      holder.add(mesh);
+      const box = new THREE.Box3().setFromBufferAttribute(mesh.geometry.attributes.position);
+      worldScale = CHARACTER_HEIGHT / (box.max.y - box.min.y);
+      holder.scale.setScalar(worldScale);
+      holder.position.set(-0.005 * worldScale, -box.min.y * worldScale, 0.03 * worldScale);
+      player.add(holder);
+
+      animator = new CharacterAnimator(bones);
+      loaderEl.classList.add('done');
+      document.getElementById('hud').classList.remove('hidden');
+      window.__ready = true;
+    }, 30);
   },
   (e) => {
     if (e.total) {
@@ -160,8 +210,8 @@ gltfLoader.load(
 
 // Blob shadow helper so the player reads well even at distance
 const blob = new THREE.Mesh(
-  new THREE.CircleGeometry(0.45, 24),
-  new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.25, depthWrite: false })
+  new THREE.CircleGeometry(0.42, 24),
+  new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.18, depthWrite: false })
 );
 blob.rotation.x = -Math.PI / 2;
 blob.position.y = 0.01;
@@ -176,9 +226,24 @@ addEventListener('keydown', (e) => {
 addEventListener('keyup', (e) => keys.delete(e.code));
 addEventListener('blur', () => keys.clear());
 
+const joystick = new Joystick(document.body);
+const jumpBtn = document.createElement('button');
+jumpBtn.className = 'jump-btn';
+jumpBtn.textContent = 'JUMP';
+document.body.appendChild(jumpBtn);
+let jumpPressed = false;
+jumpBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); jumpPressed = true; });
+const virtual = { x: 0, y: 0, sprint: false, jump: false }; // test/automation input
+window.__game = {
+  input: virtual,
+  player,
+  get animator() { return animator; },
+  setCamera(yaw, pitch, dist) { camYaw = yaw; camPitch = pitch; camDist = dist; },
+};
+
 let camYaw = Math.PI; // camera behind the character (character faces +Z)
-let camPitch = 0.35;
-let camDist = 5.5;
+let camPitch = 0.28;
+let camDist = 4.6;
 let dragging = false;
 let lastX = 0, lastY = 0;
 renderer.domElement.addEventListener('pointerdown', (e) => {
@@ -197,29 +262,43 @@ renderer.domElement.addEventListener('wheel', (e) => {
 }, { passive: true });
 
 // ---------- Movement ----------
-const WALK = 3.2, SPRINT = 6.5, GRAVITY = 22, JUMP = 7.5, PLAYER_R = 0.4;
+const WALK = 2.0, SPRINT = 5.2, GRAVITY = 22, JUMP = 7.0, PLAYER_R = 0.4;
 const velocity = new THREE.Vector3();
-let vy = 0, grounded = true, stride = 0;
+let vy = 0, grounded = true;
 const tmp = new THREE.Vector3();
 
 function update(dt) {
-  const fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-  const side = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-  const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  let fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+  let side = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+  let sprint = keys.has('ShiftLeft') || keys.has('ShiftRight') || virtual.sprint;
+  let mag = Math.min(Math.hypot(fwd, side), 1);
+  if (fwd || side) { const l = Math.hypot(fwd, side); fwd /= l; side /= l; }
+
+  // Analog stick (or automation input) overrides keyboard when deflected
+  const stick = joystick.active ? joystick.value : virtual;
+  const smag = Math.min(Math.hypot(stick.x, stick.y), 1);
+  if (smag > 0.08) {
+    fwd = stick.y / Math.max(smag, 1e-3);
+    side = stick.x / Math.max(smag, 1e-3);
+    mag = smag;
+    if (smag > 0.9) sprint = true; // push the stick all the way to run
+  } else if (!joystick.active) {
+    joystick.show(side * mag * (sprint ? 1 : 0.7), fwd * mag * (sprint ? 1 : 0.7));
+  }
+  if (joystick.active || smag > 0.08) joystick.show(stick.x, stick.y);
 
   // Camera-relative direction. Camera looks along -(sin yaw, cos yaw) from behind.
   const forward = tmp.set(-Math.sin(camYaw), 0, -Math.cos(camYaw));
   const right = new THREE.Vector3(-forward.z, 0, forward.x);
   const wish = new THREE.Vector3().addScaledVector(forward, fwd).addScaledVector(right, side);
-  const moving = wish.lengthSq() > 0;
-  if (moving) wish.normalize().multiplyScalar(sprint ? SPRINT : WALK);
+  if (wish.lengthSq() > 0) wish.normalize().multiplyScalar(sprint ? SPRINT : WALK * Math.min(mag / 0.9, 1));
 
-  velocity.lerp(wish, 1 - Math.exp(-12 * dt));
+  velocity.lerp(wish, 1 - Math.exp(-(grounded ? 10 : 2) * dt));
   player.position.addScaledVector(velocity, dt);
+  const speed = Math.hypot(velocity.x, velocity.z);
 
   // Face movement direction
-  const speed = Math.hypot(velocity.x, velocity.z);
-  if (speed > 0.2) {
+  if (speed > 0.15) {
     const target = Math.atan2(velocity.x, velocity.z);
     let d = target - player.rotation.y;
     d = Math.atan2(Math.sin(d), Math.cos(d));
@@ -227,7 +306,9 @@ function update(dt) {
   }
 
   // Jump / gravity
-  if (keys.has('Space') && grounded) { vy = JUMP; grounded = false; }
+  if ((keys.has('Space') || jumpPressed || virtual.jump) && grounded) { vy = JUMP; grounded = false; }
+  jumpPressed = false;
+  virtual.jump = false;
   vy -= GRAVITY * dt;
   player.position.y += vy * dt;
   if (player.position.y <= 0) { player.position.y = 0; vy = 0; grounded = true; }
@@ -245,17 +326,12 @@ function update(dt) {
   player.position.x = THREE.MathUtils.clamp(player.position.x, -lim, lim);
   player.position.z = THREE.MathUtils.clamp(player.position.z, -lim, lim);
 
-  // Procedural gait (model is a static mesh with no skeleton)
-  stride += dt * speed * 2.6;
-  const amt = Math.min(speed / SPRINT, 1);
-  bodyPivot.position.y = grounded ? Math.abs(Math.sin(stride)) * 0.08 * amt : 0;
-  bodyPivot.rotation.z = Math.sin(stride) * 0.05 * amt;
-  bodyPivot.rotation.x = THREE.MathUtils.lerp(bodyPivot.rotation.x, amt * 0.12, 1 - Math.exp(-8 * dt));
+  if (animator) animator.update(dt, speed, SPRINT, grounded, worldScale);
   blob.scale.setScalar(1 - Math.min(player.position.y, 2) * 0.25);
   blob.position.y = 0.01 - player.position.y;
 
   // Camera follow
-  const target = new THREE.Vector3(player.position.x, player.position.y + 1.4, player.position.z);
+  const target = new THREE.Vector3(player.position.x, player.position.y * 0.5 + 1.25, player.position.z);
   const cp = Math.cos(camPitch);
   const desired = new THREE.Vector3(
     target.x + Math.sin(camYaw) * cp * camDist,
@@ -266,14 +342,14 @@ function update(dt) {
   camera.lookAt(target);
 
   // Keep the shadow frustum around the player
-  sun.position.set(player.position.x + 20, 30, player.position.z + 12);
+  sun.position.copy(SUN_DIR).multiplyScalar(40).add(player.position);
   sun.target.position.copy(player.position);
 }
 
 // ---------- Loop ----------
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const dt = FIXED_STEP ? 1 / 30 : Math.min(clock.getDelta(), 0.05);
   update(dt);
   renderer.render(scene, camera);
 });
